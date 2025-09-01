@@ -31,6 +31,7 @@
 #include <queue>
 #include <thread>
 #include <mutex>
+#include <map>
 
 /**
  * @brief NMEA2000 interface for Maretron IPG100 devices
@@ -107,9 +108,29 @@ protected:
     std::queue<std::vector<unsigned char>> m_frameQueue;
     mutable std::mutex m_frameMutex;
     
+    // Fast Packet assembly
+    struct FastPacketAssembly {
+        unsigned long canId;
+        uint8_t totalLength;
+        uint8_t expectedFrames;
+        uint8_t receivedFrames;
+        std::vector<uint8_t> assembledData;
+        bool complete;
+        uint32_t timeoutMs;
+    };
+    std::map<unsigned long, FastPacketAssembly> m_fastPacketMap;
+    mutable std::mutex m_fastPacketMutex;
+    
     // Background processing
     std::thread m_receiveThread;
     bool m_shouldStop;
+    
+    // vcan0 monitoring for transmission verification
+    std::thread m_vcanMonitorThread;
+    int m_vcan_socket;
+    bool m_vcanMonitorRunning;
+    std::vector<unsigned long> m_transmittedFrameIDs; // Track our TX frame IDs
+    mutable std::mutex m_txFrameMutex;
     
     // Connection settings
     int m_connectTimeoutMs;
@@ -123,11 +144,25 @@ protected:
     void receiveLoop();
     bool parseIPG100Frames(const std::vector<unsigned char>& data);
     
+    // Fast Packet assembly
+    void processFastPacketFrame(unsigned long canId, const uint8_t* data, uint8_t len);
+    void cleanupExpiredFastPackets();
+    bool isCompleteMessage(unsigned long canId, const uint8_t* data, uint8_t len);
+    
     // Socket utilities
     bool connectTcpSocket();
     bool setupUdpDiscovery();
     void closeAllSockets();
     void stopReceiveThread();
+    
+    // Traffic comparison for debugging
+    void compareWithSocketCAN(const std::string& interface_name);
+    
+    // vcan0 monitoring for transmission verification
+    void startVcanMonitoring();
+    void stopVcanMonitoring();
+    void vcanMonitorLoop();
+    void recordTransmittedFrame(unsigned long canId);
 
 public:
     // Constructor - can specify IP address or use auto-discovery

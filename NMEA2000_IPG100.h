@@ -25,6 +25,10 @@
 #ifndef NMEA2000_IPG100_H
 #define NMEA2000_IPG100_H
 
+// Conditional compilation for debugging features
+// Uncomment the line below to enable vcan0 monitoring and comparison features
+//#define IPG100_ENABLE_DEBUG_FEATURES
+
 #include "NMEA2000.h"
 #include <string>
 #include <vector>
@@ -108,6 +112,15 @@ protected:
     std::queue<std::vector<unsigned char>> m_frameQueue;
     mutable std::mutex m_frameMutex;
     
+    // Frame deduplication to reduce load from redundant messages
+    struct FrameCache {
+        uint32_t can_id;
+        std::vector<uint8_t> data;
+        std::chrono::steady_clock::time_point timestamp;
+    };
+    std::map<uint32_t, FrameCache> m_frameCache; // Cache by CAN ID
+    mutable std::mutex m_frameCacheMutex;
+    
     // Fast Packet assembly
     struct FastPacketAssembly {
         unsigned long canId;
@@ -125,12 +138,14 @@ protected:
     std::thread m_receiveThread;
     bool m_shouldStop;
     
-    // vcan0 monitoring for transmission verification
+#ifdef IPG100_ENABLE_DEBUG_FEATURES
+    // vcan0 monitoring for transmission verification (DEBUG ONLY)
     std::thread m_vcanMonitorThread;
     int m_vcan_socket;
     bool m_vcanMonitorRunning;
     std::vector<unsigned long> m_transmittedFrameIDs; // Track our TX frame IDs
     mutable std::mutex m_txFrameMutex;
+#endif
     
     // Connection settings
     int m_connectTimeoutMs;
@@ -155,14 +170,16 @@ protected:
     void closeAllSockets();
     void stopReceiveThread();
     
-    // Traffic comparison for debugging
+#ifdef IPG100_ENABLE_DEBUG_FEATURES
+    // Traffic comparison for debugging (DEBUG ONLY)
     void compareWithSocketCAN(const std::string& interface_name);
     
-    // vcan0 monitoring for transmission verification
+    // vcan0 monitoring for transmission verification (DEBUG ONLY)
     void startVcanMonitoring();
     void stopVcanMonitoring();
     void vcanMonitorLoop();
     void recordTransmittedFrame(unsigned long canId);
+#endif
 
 public:
     // Constructor - can specify IP address or use auto-discovery

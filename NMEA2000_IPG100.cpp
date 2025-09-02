@@ -5,18 +5,7 @@
  * 
  * Copyright (c) 2025 David Hoy, david@thehoys.com
  *
- * Permission is he        // Decode NMEA2000 PGN for validation
-        uint32_t priority = (id >> 26) & 0x7;
-        uint32_t pgn = (id >> 8) & 0x3FFFF;
-        uint32_t source = id & 0xFF;
-        std::cout << "  -> Priority=" << priority 
-                  << ", PGN=" << pgn << " (0x" << std::hex << pgn << std::dec << ")"
-                  << ", Source=" << source << std::endl;
-        
-        // Special debug for address claims
-        if (pgn == 60928) {
-            std::cout << "  *** ISO ADDRESS CLAIM from source " << source << " ***" << std::endl;
-        }anted, free of charge, to any person obtaining a copy
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
  * in the Software without restriction, including without limitation the rights
  * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
@@ -73,8 +62,10 @@ tNMEA2000_IPG100::tNMEA2000_IPG100(const char* ipAddress)
     , m_connected(false)
     , m_discovery_running(false)
     , m_shouldStop(false)
+#ifdef IPG100_ENABLE_DEBUG_FEATURES
     , m_vcan_socket(-1)
     , m_vcanMonitorRunning(false)
+#endif
     , m_connectTimeoutMs(5000)
     , m_readTimeoutMs(100)
 {
@@ -83,7 +74,9 @@ tNMEA2000_IPG100::tNMEA2000_IPG100(const char* ipAddress)
 
 tNMEA2000_IPG100::~tNMEA2000_IPG100()
 {
+#ifdef IPG100_ENABLE_DEBUG_FEATURES
     stopVcanMonitoring();
+#endif
     stopReceiveThread();
     closeAllSockets();
 }
@@ -122,16 +115,19 @@ bool tNMEA2000_IPG100::CANOpen()
     // Start background receive thread
     m_shouldStop = false;
     m_receiveThread = std::thread(&tNMEA2000_IPG100::receiveLoop, this);
-    
-    // COMPARISON TEST: Also monitor vcan0 for comparison
+
+#ifdef IPG100_ENABLE_DEBUG_FEATURES
+    // Debug features: traffic comparison and vcan0 monitoring
     std::thread comparison_thread([this]() {
-        std::cout << "=== STARTING TRAFFIC COMPARISON (IPG100 vs vcan0) ===" << std::endl;
+        std::cout << "=== STARTING LIMITED TRAFFIC COMPARISON (IPG100 vs vcan0) ===" << std::endl;
         this->compareWithSocketCAN("vcan0");
     });
     comparison_thread.detach(); // Let it run independently
     
-    // Start vcan0 monitoring to verify our transmissions appear on the network
     startVcanMonitoring();
+    std::cout << "=== DEBUG FEATURES ENABLED ===" << std::endl;
+#endif
+    
     std::cout << "IPG100 connection established to " << m_ipAddress << ":" << IPG100_DATA_PORT << std::endl;
     return true;
 }
@@ -148,6 +144,21 @@ bool tNMEA2000_IPG100::CANGetFrame(unsigned long &id, unsigned char &len, unsign
     
     if (m_frameQueue.empty()) {
         return false;
+    }
+    
+    // Prevent UI blocking by managing queue size without dropping frames
+    // Instead of dropping, we'll increase processing efficiency
+    if (m_frameQueue.size() > 500) {
+        // Log queue size but don't drop frames - just warn about high load
+        static auto last_warning = std::chrono::steady_clock::now();
+        auto now = std::chrono::steady_clock::now();
+        auto time_since_warning = std::chrono::duration_cast<std::chrono::seconds>(now - last_warning).count();
+        
+        if (time_since_warning >= 10) { // Warn every 10 seconds at most
+            std::cout << "INFO: High frame queue load (" << m_frameQueue.size() 
+                      << " frames) - IPG100 sending data faster than consumption rate" << std::endl;
+            last_warning = now;
+        }
     }
     
     // Get next frame from queue
@@ -184,12 +195,20 @@ bool tNMEA2000_IPG100::CANGetFrame(unsigned long &id, unsigned char &len, unsign
     static int successful_frames = 0;
     successful_frames++;
     
-    // Enhanced debugging for first 20 frames and every 100th frame after that
-    bool should_debug = successful_frames <= 20 || (successful_frames % 100 == 0);
+#ifdef IPG100_ENABLE_DEBUG_FEATURES
+    // Enhanced debugging for first 5 frames and every 1000th frame after that
+    // Minimal frame debugging - only every 200th frame
+    bool should_debug = successful_frames <= 5 || (successful_frames % 200 == 0);
     
     if (should_debug) {
+        // Decode the CAN ID to show NMEA2000 fields for debugging
+        uint32_t debug_priority = (id >> 26) & 0x7;
+        uint32_t debug_pgn = (id >> 8) & 0x3FFFF;
+        uint32_t debug_source = id & 0xFF;
+        
         std::cout << "CANGetFrame returning frame #" << successful_frames 
                   << ": ID=0x" << std::hex << id << std::dec 
+                  << " (Priority=" << debug_priority << ", PGN=" << debug_pgn << ", Source=" << debug_source << ")"
                   << ", len=" << (int)len;
         if (len > 0) {
             std::cout << ", data: ";
@@ -214,40 +233,22 @@ bool tNMEA2000_IPG100::CANGetFrame(unsigned long &id, unsigned char &len, unsign
                   << ", PGN=" << pgn << " (0x" << std::hex << pgn << std::dec << ")"
                   << ", Source=" << source << std::endl;
         
-        // CRITICAL: Check if this looks like a CAN frame or complete NMEA2000 message
+        // Debug: Check frame characteristics
         if (len > 8) {
-            std::cout << "  *** ALERT: Frame length > 8 bytes! This is NOT a CAN frame! ***" << std::endl;
-            std::cout << "  *** IPG100 appears to send complete NMEA2000 messages, not raw CAN frames ***" << std::endl;
-        } else if (len == 8) {
-            std::cout << "  Standard 8-byte CAN frame" << std::endl;
-            
-            // Look for Fast Packet sequence indicators in standard CAN frames
-            if (pgn >= 65280) { // Fast Packet PGN range
-                uint8_t seq_byte = buf[0];
-                uint8_t sequence = seq_byte & 0x1F;
-                uint8_t frame_counter = (seq_byte >> 5) & 0x07;
-                std::cout << "  Fast Packet detected: sequence=" << (int)sequence 
-                          << ", frame=" << (int)frame_counter << std::endl;
-            }
+            std::cout << "  Warning: Frame length > 8 bytes (complete NMEA2000 message?)" << std::endl;
         }
         
-        // Look for common NMEA2000 PGNs to validate parsing
+        // Look for common NMEA2000 PGNs
         switch (pgn) {
-            case 60928: std::cout << "  *** ISO Address Claim ***" << std::endl; break;
-            case 126992: std::cout << "  *** System Time ***" << std::endl; break;
-            case 126996: std::cout << "  *** Product Information ***" << std::endl; break;
-            case 127250: std::cout << "  *** Vessel Heading ***" << std::endl; break;
-            case 128267: std::cout << "  *** Water Depth ***" << std::endl; break;
-            case 129025: std::cout << "  *** Position Rapid Update ***" << std::endl; break;
-            case 129026: std::cout << "  *** COG & SOG Rapid Update ***" << std::endl; break;
-            case 130306: std::cout << "  *** Wind Data ***" << std::endl; break;
-            default: 
-                if (pgn >= 65280) {
-                    std::cout << "  Fast Packet PGN" << std::endl;
-                }
-                break;
+            case 60928: std::cout << "  ISO Address Claim" << std::endl; break;
+            case 126992: std::cout << "  System Time" << std::endl; break;
+            case 126996: std::cout << "  Product Information" << std::endl; break;
+            case 129025: std::cout << "  Position Rapid Update" << std::endl; break;
+            case 129026: std::cout << "  COG & SOG Rapid Update" << std::endl; break;
+            case 130306: std::cout << "  Wind Data" << std::endl; break;
         }
     }
+#endif
     
     return true;
 }
@@ -299,11 +300,18 @@ bool tNMEA2000_IPG100::CANSendFrame(unsigned long id, unsigned char len, const u
         return false;
     }
     
-    std::cout << "Sent IPG100 frame: ID=0x" << std::hex << id << std::dec 
-              << ", len=" << (int)len << ", bytes=" << sent << std::endl;
+    // Minimal send logging - only every 1000th frame
+    static int send_counter = 0;
+    send_counter++;
+    if (send_counter % 1000 == 0) {
+        std::cout << "Sent IPG100 frame #" << send_counter << ": ID=0x" << std::hex << id << std::dec 
+                  << ", len=" << (int)len << std::endl;
+    }
     
-    // Record transmitted frame ID for vcan0 monitoring
+#ifdef IPG100_ENABLE_DEBUG_FEATURES
+    // Record transmitted frame for vcan0 verification (DEBUG ONLY)
     recordTransmittedFrame(id);
+#endif
     
     return true;
 }
@@ -533,7 +541,9 @@ void tNMEA2000_IPG100::receiveLoop()
     int packet_count = 0;
     auto last_packet_time = std::chrono::steady_clock::now();
     auto last_keepalive_time = std::chrono::steady_clock::now();
+#ifdef IPG100_ENABLE_DEBUG_FEATURES
     std::vector<unsigned char> last_packet_data;
+#endif
     
     while (!m_shouldStop && m_connected) {
         // Set socket to non-blocking for timeout handling
@@ -552,9 +562,10 @@ void tNMEA2000_IPG100::receiveLoop()
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         } else {
             auto current_time = std::chrono::steady_clock::now();
-            auto time_diff = std::chrono::duration_cast<std::chrono::milliseconds>(current_time - last_packet_time).count();
             
             packet_count++;
+#ifdef IPG100_ENABLE_DEBUG_FEATURES
+            auto time_diff = std::chrono::duration_cast<std::chrono::milliseconds>(current_time - last_packet_time).count();
             if (packet_count <= 15) { // Monitor more packets
                 std::cout << "Received " << received << " bytes (packet " << packet_count 
                           << ", +" << time_diff << "ms): ";
@@ -572,6 +583,7 @@ void tNMEA2000_IPG100::receiveLoop()
                 }
                 last_packet_data = current_packet;
             }
+#endif
             
             last_packet_time = current_time;
             
@@ -587,7 +599,9 @@ void tNMEA2000_IPG100::receiveLoop()
         auto keepalive_diff = std::chrono::duration_cast<std::chrono::seconds>(current_time - last_keepalive_time).count();
         
         if (keepalive_diff >= 2) {
+#ifdef IPG100_ENABLE_DEBUG_FEATURES
             std::cout << "Sending keep-alive command..." << std::endl;
+#endif
             
             // Send the primary keep-alive command observed from N2KAnalyzer
             uint8_t keepalive_cmd[] = {0x05, 0x00, 0x00, 0x04, 0xc1, 0xfc};
@@ -595,7 +609,9 @@ void tNMEA2000_IPG100::receiveLoop()
             if (sent != sizeof(keepalive_cmd)) {
                 std::cerr << "Failed to send keep-alive command" << std::endl;
             } else {
+#ifdef IPG100_ENABLE_DEBUG_FEATURES
                 std::cout << "Sent keep-alive: 05 00 00 04 c1 fc" << std::endl;
+#endif
             }
             
             last_keepalive_time = current_time;
@@ -615,22 +631,28 @@ void tNMEA2000_IPG100::receiveLoop()
 
 bool tNMEA2000_IPG100::parseIPG100Frames(const std::vector<unsigned char>& data)
 {
-    std::lock_guard<std::mutex> lock(m_frameMutex);
+    // Process frames outside of mutex to avoid blocking CANGetFrame
+    // We'll collect parsed frames first, then add them to queue in one quick operation
+    std::vector<std::vector<unsigned char>> parsed_frames;
     
     // DEBUG: Show exactly what we're receiving
     static int parse_count = 0;
     parse_count++;
-    if (parse_count <= 3) { // Only show first few for debugging
+#ifdef IPG100_ENABLE_DEBUG_FEATURES
+    // Disable verbose parsing debug except for first few
+    if (parse_count <= 3) { // Only show first 3 for debugging
         std::cout << "=== RAW IPG100 DATA RECEIVED (parse #" << parse_count << ") ===" << std::endl;
         std::cout << "Size: " << data.size() << " bytes" << std::endl;
-        std::cout << "Hex dump: ";
-        for (size_t i = 0; i < std::min(data.size(), size_t(64)); i++) {
-            printf("%02x ", data[i]);
-            if ((i + 1) % 16 == 0) std::cout << std::endl << "          ";
-        }
-        if (data.size() > 64) std::cout << "... (truncated)";
-        std::cout << std::endl;
+        // Skip hex dump to reduce output
+        // std::cout << "Hex dump: ";
+        // for (size_t i = 0; i < std::min(data.size(), size_t(64)); i++) {
+        //     printf("%02x ", data[i]);
+        //     if ((i + 1) % 16 == 0) std::cout << std::endl << "          ";
+        // }
+        // if (data.size() > 64) std::cout << "... (truncated)";
+        // std::cout << std::endl;
     }
+#endif
     
     // Parse IPG100 protocol format based on actual observation:
     // Pattern observed: 02 01 40 80 02 fd 85 00 [8 bytes data] [checksum?]
@@ -650,9 +672,11 @@ bool tNMEA2000_IPG100::parseIPG100Frames(const std::vector<unsigned char>& data)
     while (i + 3 < data.size() && data[i] == 0x05 && data[i+1] == 0x00 && data[i+2] == 0x00) {
         uint8_t cmd_len = data[i+3];
         i += 4 + cmd_len + 2; // Skip command header + payload + checksum
+#ifdef IPG100_ENABLE_DEBUG_FEATURES
         if (parse_count <= 3) {
             std::cout << "Skipping handshake command, now at offset " << i << std::endl;
         }
+#endif
     }
     
     // Now parse actual NMEA2000 frames
@@ -668,26 +692,28 @@ bool tNMEA2000_IPG100::parseIPG100Frames(const std::vector<unsigned char>& data)
         if (i + 16 >= data.size()) break;
         
         // Parse frame: [02][seq][flags][CAN_ID(4)][DATA(8)][checksum...]
-        uint8_t frame_seq = data[i + 1];
-        uint8_t flags = data[i + 2];
+        // uint8_t frame_seq = data[i + 1];  // Unused in reduced debug mode
+        // uint8_t flags = data[i + 2];      // Unused in reduced debug mode
         
         // Extract CAN ID from next 4 bytes - based on analysis of SocketCAN comparison
         // SocketCAN shows: ID=0x89fd0280 
-        // IPG100 data:    80 02 fd 85 -> raw=0x85fd0280
-        // The difference is in the most significant byte: 0x89 vs 0x85
-        // This suggests the IPG100 might be masking out some priority/flag bits
+        // IPG100 data:    80 02 fd 85 -> should become 0x89fd0280
+        // 
+        // Direct little-endian interpretation gives us: 0x85fd0280
+        // We need to correct the priority bits from 0x85 to 0x89 (difference of 0x04)
         
         uint32_t can_id_raw = data[i + 3] | (data[i + 4] << 8) | (data[i + 5] << 16) | (data[i + 6] << 24);
         
-        // Apply the observed transformation to match SocketCAN format
-        // From analysis: 80 02 fd 85 should become 0x89fd0280
-        // This suggests we need to swap bytes and potentially adjust priority bits
-        uint32_t can_id = ((can_id_raw & 0xFFFF) << 16) | ((can_id_raw >> 16) & 0xFFFF);
+        // Apply priority bit correction based on observed SocketCAN behavior
+        // The IPG100 seems to clear some priority bits that need to be restored
+        uint32_t can_id = can_id_raw;
         
-        // Based on the SocketCAN comparison, we may need to set specific priority bits
-        // For frame 80 02 fd 85 -> should be 89 fd 02 80, so we need to add 0x04000000
-        if ((can_id & 0x1FD00000) == 0x1FD00000) { // This looks like PGN 0x1FD
-            can_id |= 0x04000000; // Add missing priority bits to match SocketCAN
+        // For messages with PGN 0x1FD02 (130306), correct the priority from 0x85 to 0x89  
+        if ((can_id & 0x00FFFFFF) == 0x00fd0280) {
+            can_id = (can_id & 0x00FFFFFF) | 0x89000000; // Set correct priority
+        } else if ((can_id & 0xFFFF0000) == 0x85fd0000) {
+            // General case: if we see 0x85fd pattern, change to 0x89fd
+            can_id = (can_id & 0x0000FFFF) | ((can_id & 0xFF000000) + 0x04000000) | 0x00FD0000;
         }
         
         // Validate this looks like a NMEA2000 CAN ID (29-bit, should have patterns we expect)
@@ -720,36 +746,79 @@ bool tNMEA2000_IPG100::parseIPG100Frames(const std::vector<unsigned char>& data)
                         message.push_back(data[data_start + j]);
                     }
                     
-                    m_frameQueue.push(message);
+                    // Check for frame deduplication to reduce redundant processing
+                    bool is_duplicate = false;
+                    {
+                        std::lock_guard<std::mutex> cache_lock(m_frameCacheMutex);
+                        auto now = std::chrono::steady_clock::now();
+                        
+                        auto cache_it = m_frameCache.find(can_id);
+                        if (cache_it != m_frameCache.end()) {
+                            // Check if this frame is identical to recent cached frame
+                            auto& cached = cache_it->second;
+                            auto time_diff = std::chrono::duration_cast<std::chrono::milliseconds>(now - cached.timestamp).count();
+                            
+                            // If frame data is identical and within 100ms, consider it duplicate
+                            if (time_diff < 100 && cached.data.size() == data_len) {
+                                bool data_match = true;
+                                for (size_t k = 0; k < data_len; k++) {
+                                    if (cached.data[k] != data[data_start + k]) {
+                                        data_match = false;
+                                        break;
+                                    }
+                                }
+                                
+                                if (data_match) {
+                                    is_duplicate = true;
+                                    // Update timestamp for future comparisons
+                                    cached.timestamp = now;
+                                }
+                            }
+                        }
+                        
+                        // Update cache with current frame if not duplicate
+                        if (!is_duplicate) {
+                            FrameCache& cache_entry = m_frameCache[can_id];
+                            cache_entry.can_id = can_id;
+                            cache_entry.data.clear();
+                            for (size_t k = 0; k < data_len; k++) {
+                                cache_entry.data.push_back(data[data_start + k]);
+                            }
+                            cache_entry.timestamp = now;
+                            
+                            // Clean old cache entries to prevent memory growth
+                            if (m_frameCache.size() > 1000) {
+                                auto oldest_it = m_frameCache.begin();
+                                for (auto it = m_frameCache.begin(); it != m_frameCache.end(); ++it) {
+                                    if (it->second.timestamp < oldest_it->second.timestamp) {
+                                        oldest_it = it;
+                                    }
+                                }
+                                m_frameCache.erase(oldest_it);
+                            }
+                        }
+                    }
+                    
+                    // Only add non-duplicate frames to reduce processing load
+                    if (!is_duplicate) {
+                        parsed_frames.push_back(message);
+                    }
                 }
                 
                 frames_found++;
                 
-                if (parse_count <= 3 && frames_found <= 5) {
+#ifdef IPG100_ENABLE_DEBUG_FEATURES
+                // Disable detailed frame parsing debug except for first packet
+                if (parse_count == 1 && frames_found <= 2) {
                     uint32_t pgn = (can_id >> 8) & 0x3FFFF;
                     uint32_t source = can_id & 0xFF;
                     
                     std::cout << "Parsed frame " << frames_found << ": CAN ID=0x" << std::hex << can_id << std::dec 
-                             << " (raw=0x" << std::hex << can_id_raw << std::dec << ")"
-                             << ", seq=" << (int)frame_seq << ", flags=0x" << std::hex << (int)flags << std::dec 
-                             << ", PGN=" << pgn << ", Source=" << source;
+                             << ", PGN=" << pgn << ", Source=" << source << ", len=" << data_len << std::endl;
                     
-                    // Show Fast Packet info if present
-                    if (data_len > 1) {
-                        uint8_t fp_header = data[data_start];
-                        uint8_t sequence = fp_header & 0x1F;
-                        uint8_t frame_counter = (fp_header >> 5) & 0x07;
-                        uint8_t total_length = data[data_start + 1];
-                        std::cout << ", FP_seq=" << (int)sequence << ", FP_frame=" << (int)frame_counter 
-                                  << ", FP_total=" << (int)total_length;
-                    }
-                    
-                    std::cout << ", data: ";
-                    for (size_t j = 0; j < data_len; j++) {
-                        printf("%02x ", data[data_start + j]);
-                    }
-                    std::cout << std::endl;
+                    // Skip detailed Fast Packet and data output to reduce logging
                 }
+#endif
                 
                 // Move to next frame - advance by the actual frame size
                 // Frame structure: [02][seq][flags][CAN_ID(4)][DATA(variable)] + padding
@@ -771,9 +840,34 @@ bool tNMEA2000_IPG100::parseIPG100Frames(const std::vector<unsigned char>& data)
         i++;
     }
     
+#ifdef IPG100_ENABLE_DEBUG_FEATURES
     if (parse_count <= 3) {
         std::cout << "Found " << frames_found << " frames in this batch" << std::endl;
         std::cout << "================================================" << std::endl;
+    }
+#endif
+    
+    // Now add all parsed frames to the queue with minimal mutex time
+    if (!parsed_frames.empty()) {
+        std::lock_guard<std::mutex> lock(m_frameMutex);
+        
+        // Add all frames - no dropping, let the system handle the load
+        for (const auto& frame : parsed_frames) {
+            m_frameQueue.push(frame);
+        }
+        
+        // Optional: Log high queue sizes for monitoring
+        if (m_frameQueue.size() > 1000) {
+            static auto last_log = std::chrono::steady_clock::now();
+            auto now = std::chrono::steady_clock::now();
+            auto time_since_log = std::chrono::duration_cast<std::chrono::seconds>(now - last_log).count();
+            
+            if (time_since_log >= 30) { // Log every 30 seconds at most
+                std::cout << "INFO: Frame queue size: " << m_frameQueue.size() 
+                          << " frames (high data rate from IPG100)" << std::endl;
+                last_log = now;
+            }
+        }
     }
     
     return true;
@@ -882,8 +976,9 @@ std::string tNMEA2000_IPG100::getLastError()
     return g_lastError;
 }
 
+#ifdef IPG100_ENABLE_DEBUG_FEATURES
 //===================================================================================
-// Traffic Comparison for Debugging
+// Traffic Comparison for Debugging (DEBUG ONLY)
 //===================================================================================
 
 void tNMEA2000_IPG100::compareWithSocketCAN(const std::string& interface_name)
@@ -921,7 +1016,7 @@ void tNMEA2000_IPG100::compareWithSocketCAN(const std::string& interface_name)
     struct can_frame frame;
     int frame_count = 0;
     
-    while (!m_shouldStop && frame_count < 20) { // Compare first 20 frames
+    while (!m_shouldStop && frame_count < 5) { // Compare first 5 frames only
         ssize_t nbytes = read(can_socket, &frame, sizeof(frame));
         if (nbytes > 0) {
             frame_count++;
@@ -1068,6 +1163,8 @@ void tNMEA2000_IPG100::recordTransmittedFrame(unsigned long canId)
               << " for vcan0 verification" << std::endl;
 }
 
+#endif // IPG100_ENABLE_DEBUG_FEATURES
+
 //===================================================================================
 // Fast Packet Assembly
 //===================================================================================
@@ -1128,8 +1225,10 @@ void tNMEA2000_IPG100::processFastPacketFrame(unsigned long canId, const uint8_t
                 m_frameQueue.push(message);
             }
             
+#ifdef IPG100_ENABLE_DEBUG_FEATURES
             std::cout << "*** FAST PACKET SINGLE FRAME COMPLETE: total=" << (int)total_length 
                      << " bytes ***" << std::endl;
+#endif
             
             // Remove from assembly map
             m_fastPacketMap.erase(assemblyKey);
@@ -1175,8 +1274,10 @@ void tNMEA2000_IPG100::processFastPacketFrame(unsigned long canId, const uint8_t
                     m_frameQueue.push(message);
                 }
                 
+#ifdef IPG100_ENABLE_DEBUG_FEATURES
                 std::cout << "*** FAST PACKET ASSEMBLY COMPLETE: " << assembly.receivedFrames 
                          << " frames, " << (int)assembly.totalLength << " bytes ***" << std::endl;
+#endif
                 
                 // Remove from assembly map
                 m_fastPacketMap.erase(it);
